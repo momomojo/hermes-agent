@@ -1404,6 +1404,53 @@ class TestCaptureEmptyResultClipFallback:
         assert cap.width == 1 and cap.height == 1
         assert len(cap.elements) >= 1
 
+    @pytest.mark.parametrize("mode", ["vision", "som"])
+    @pytest.mark.parametrize("transport", ["mcp", "cli"])
+    def test_structured_refusal_is_reported_and_disarms_target(self, mode, transport):
+        backend = _make_cua_backend_with_windows([])
+        window = {"app_name": "Fixture", "pid": 7, "window_id": 9, "is_on_screen": True}
+        windows = {"structuredContent": {"windows": [window]}, "data": "", "images": []}
+        empty = {"structuredContent": {}, "data": "", "images": []}
+        refused = {"isError": False, "structuredContent": {
+            "status": "refused", "refusal": {"code": "session_ended"},
+        }, "data": "", "images": []}
+        session = backend._session
+        session._has_tool.return_value = False
+        session.capabilities_discovered = True
+        session.supports_input_property.return_value = False
+        session.call_tool.side_effect = [windows, refused if transport == "mcp" else empty]
+        session._call_tool_via_cli.return_value = refused
+
+        with pytest.raises(RuntimeError, match="get_window_state refused: session_ended"):
+            backend.capture(mode=mode, app="Fixture")
+
+        assert backend._active_pid is None
+        assert backend._active_window_id is None
+        assert backend._session._call_tool_via_cli.call_count == int(transport == "cli")
+
+    def test_empty_combined_capture_recovers_tree_on_same_session(self):
+        window = {"app_name": "Fixture", "pid": 7, "window_id": 9, "is_on_screen": True}
+        backend = _make_cua_backend_with_windows([])
+        session = backend._session
+        session.supports_input_property.return_value = True
+        session.call_tool.side_effect = [
+            {"structuredContent": {"windows": [window]}, "data": "", "images": []},
+            {"structuredContent": {}, "data": "", "images": []},
+            {"structuredContent": {"elements": [
+                {"element_index": 3, "element_token": "fixture:3", "role": "AXButton",
+                 "label": "Review", "frame": {"x": 1, "y": 2, "w": 3, "h": 4}},
+            ]}, "data": "", "images": []},
+        ]
+
+        captured = backend.capture(mode="som", app="Fixture")
+
+        assert [e.label for e in captured.elements] == ["Review"]
+        assert backend._snapshot_tokens == {3: "fixture:3"}
+        first, second = [call.args[1] for call in session.call_tool.call_args_list[1:]]
+        assert second == {**first, "include_screenshot": False}
+        session._call_tool_via_cli.assert_not_called()
+
+
 class TestCaptureAppFilterNoMatch:
     """capture(app=X) must not silently fall back to the frontmost window
     when X matches nothing — on a non-English macOS, list_windows returns
@@ -1448,11 +1495,12 @@ class TestCaptureAppFilterNoMatch:
         backend._session.call_tool.side_effect = [
             {"data": "", "images": [], "isError": False,
              "structuredContent": {"windows": windows}},
-            {"data": "✅ Chrome — 0 elements\n", "images": [], "isError": False,
+            {"data": 'Chrome\nAXWindow "Guides"', "images": [], "isError": False,
              "structuredContent": None},
         ]
 
-        backend.capture(mode="ax")
+        with patch("sys.platform", "linux"):
+            backend.capture(mode="ax")
 
         assert backend._active_pid == 200
         assert backend._active_window_id == 2
@@ -2123,6 +2171,7 @@ class TestElementTokenAttachment:
         backend = self._backend_with_session({
             "click": {"input.pointer.click", "accessibility.element_tokens"},
         })
+        backend._session.supports_input_property.return_value = False
         backend._snapshot_tokens = {5: "s0001:5", 6: "s0001:6"}
         backend.click(element=5, button="left")
         name, args = backend._session.call_tool.call_args.args
@@ -2131,6 +2180,24 @@ class TestElementTokenAttachment:
         # The matching token rode along — cua-driver will prefer it.
         assert args["element_token"] == "s0001:5"
 
+
+    @pytest.mark.parametrize("schema_has_token", [True, False])
+    def test_field_write_uses_the_latest_handle_if_the_live_schema_accepts_it(self, schema_has_token):
+        backend = self._backend_with_session({})
+        backend._session.supports_input_property.side_effect = (
+            lambda tool, field: tool == "set_value" and field == "element_token" and schema_has_token
+        )
+        backend._snapshot_tokens = {5: "fixture:5"}
+
+        backend.set_value("Synthetic question", element=5)
+
+        name, args = backend._session.call_tool.call_args.args
+        assert name == "set_value"
+        assert (args["pid"], args["window_id"], args["element_index"]) == (111, 222, 5)
+        if schema_has_token:
+            assert args["element_token"] == "fixture:5"
+        else:
+            assert "element_token" not in args
 
     def test_capture_refreshes_snapshot_tokens(self):
         """A fresh capture should overwrite any stale tokens from a
