@@ -2171,6 +2171,7 @@ class TestElementTokenAttachment:
         backend = self._backend_with_session({
             "click": {"input.pointer.click", "accessibility.element_tokens"},
         })
+        backend._session.supports_input_property.return_value = False
         backend._snapshot_tokens = {5: "s0001:5", 6: "s0001:6"}
         backend.click(element=5, button="left")
         name, args = backend._session.call_tool.call_args.args
@@ -2179,6 +2180,24 @@ class TestElementTokenAttachment:
         # The matching token rode along — cua-driver will prefer it.
         assert args["element_token"] == "s0001:5"
 
+
+    @pytest.mark.parametrize("schema_has_token", [True, False])
+    def test_field_write_uses_the_latest_handle_if_the_live_schema_accepts_it(self, schema_has_token):
+        backend = self._backend_with_session({})
+        backend._session.supports_input_property.side_effect = (
+            lambda tool, field: tool == "set_value" and field == "element_token" and schema_has_token
+        )
+        backend._snapshot_tokens = {5: "fixture:5"}
+
+        backend.set_value("Synthetic question", element=5)
+
+        name, args = backend._session.call_tool.call_args.args
+        assert name == "set_value"
+        assert (args["pid"], args["window_id"], args["element_index"]) == (111, 222, 5)
+        if schema_has_token:
+            assert args["element_token"] == "fixture:5"
+        else:
+            assert "element_token" not in args
 
     def test_capture_refreshes_snapshot_tokens(self):
         """A fresh capture should overwrite any stale tokens from a
